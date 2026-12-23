@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Online multiplayer server for Raja Battle Royale (rooms, matchmaking, chat, admin API)","engines":{"node":">=18"},"main":"server.js","name":"raja-battle-royale-server","scripts":{"start":"node server.js"},"version":"1.0.0"}

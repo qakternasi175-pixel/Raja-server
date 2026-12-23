@@ -1,0 +1,16 @@
+# Render Blueprint — Raja Battle Royale game server (free tier)
+# Render regions: singapore is supported for web services.
+services:
+  - type: web
+    name: raja-battle-royale-server
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: ADMIN_KEY
+        generateValue: true   # Render creates a secret admin key; copy it from the dashboard into the Raja Admin app

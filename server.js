@@ -261,6 +261,47 @@ const server = http.createServer(async (req, res) => {
       target.ws.close(4001, 'kicked');
       return json(res, 200, { ok: true, kicked: target.name });
     }
+    if (path === '/admin/move-player' && req.method === 'POST') {
+      // Admin decides which match/room a player goes to.
+      const body = await readBody(req);
+      const target = [...players.values()].find(p => p.id === body.playerId || (body.uid && p.uid === String(body.uid)));
+      if (!target) return json(res, 404, { ok: false, error: 'Player not found' });
+      let room;
+      if (body.code === 'new' || !body.code) {
+        room = makeRoom({ mode: body.mode, map: body.map, botsFill: body.botsFill });
+      } else {
+        room = rooms.get(String(body.code).toUpperCase().trim());
+        if (!room) return json(res, 404, { ok: false, error: 'Room not found' });
+        if (room.players.size >= MAX_PLAYERS) return json(res, 409, { ok: false, error: 'Room is full' });
+      }
+      joinRoom(target, room);
+      send(target, { type: 'notice', text: 'Admin moved you to room ' + room.code });
+      return json(res, 200, { ok: true, player: target.name, code: room.code });
+    }
+    if (path === '/admin/start-room' && req.method === 'POST') {
+      const body = await readBody(req);
+      const room = rooms.get(String(body.code || '').toUpperCase().trim());
+      if (!room) return json(res, 404, { ok: false, error: 'Room not found' });
+      if (room.state === 'playing') return json(res, 409, { ok: false, error: 'Match already started' });
+      room.state = 'playing';
+      broadcast(room, {
+        type: 'match-started', code: room.code, mode: room.mode, map: room.map,
+        botsFill: room.botsFill, botsNeeded: room.botsFill ? Math.max(0, MAX_PLAYERS - room.players.size) : 0,
+        players: [...room.players.values()].map(p => ({ id: p.id, name: p.name })),
+      });
+      return json(res, 200, { ok: true, code: room.code, players: room.players.size });
+    }
+    if (path === '/admin/close-room' && req.method === 'POST') {
+      const body = await readBody(req);
+      const room = rooms.get(String(body.code || '').toUpperCase().trim());
+      if (!room) return json(res, 404, { ok: false, error: 'Room not found' });
+      for (const p of [...room.players.values()]) {
+        send(p, { type: 'notice', text: 'Admin closed this room' });
+        leaveRoom(p);
+      }
+      rooms.delete(room.code);
+      return json(res, 200, { ok: true, closed: room.code });
+    }
     if (path === '/admin/maintenance' && req.method === 'POST') {
       const body = await readBody(req);
       maintenance = { on: !!body.on, message: String(body.message || '').slice(0, 200) };

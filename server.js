@@ -3,7 +3,7 @@
  * Raja Battle Royale — online game server
  * Rooms (6-char code), quick matchmaking (max 20/room), lobby sync,
  * host-started matches, in-match state relay, chat, and an admin API.
- * In-memory only (no database). Deploy on Render free tier.
+ * Deploy on Render free tier.
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -13,6 +13,8 @@ const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const MAX_PLAYERS = 20;
 const STATE_MIN_INTERVAL_MS = 50; // throttle state relay per player (~20/s)
+// --- Matchmaking (step 1) ---
+const QUICK_MATCH_TIMEOUT_MS = Number(process.env.QUICK_MATCH_TIMEOUT_MS) || 30000;
 const startedAt = Date.now();
 
 /** @type {Map<string, object>} roomCode -> room */
@@ -65,6 +67,8 @@ function makeRoom(opts = {}) {
     map: opts.map || 'island',
     botsFill: opts.botsFill !== false,
     quick: !!opts.quick,
+    targetPlayers: MAX_PLAYERS,
+    queueTimer: null,
     players: new Map(),
     createdAt: Date.now(),
   };
@@ -87,6 +91,7 @@ function leaveRoom(player) {
   if (!room) return;
   room.players.delete(player.id);
   if (room.players.size === 0) {
+    if (room.queueTimer) clearTimeout(room.queueTimer);
     rooms.delete(room.code);
     return;
   }
@@ -94,19 +99,43 @@ function leaveRoom(player) {
   broadcast(room, { type: 'player-left', playerId: player.id, name: player.name });
   broadcast(room, lobbyPayload(room));
 }
+function startMatch(room) {
+  if (room.state === 'playing') return;
+  if (room.queueTimer) { clearTimeout(room.queueTimer); room.queueTimer = null; }
+  room.state = 'playing';
+  broadcast(room, {
+    type: 'match-started', code: room.code, mode: room.mode, map: room.map,
+    botsFill: room.botsFill,
+    botsNeeded: room.botsFill ? Math.max(0, room.targetPlayers - room.players.size) : 0,
+    players: [...room.players.values()].map(p => ({ id: p.id, name: p.name })),
+  });
+}
 function quickMatch(player, opts = {}) {
+  const mode = opts.mode || 'battle-royale';
   for (const room of rooms.values()) {
-    if (room.quick && room.state === 'lobby' && room.players.size < MAX_PLAYERS &&
-        room.mode === (opts.mode || 'battle-royale')) {
+    if (room.quick && room.state === 'lobby' && room.players.size < room.targetPlayers &&
+        room.mode === mode) {
       joinRoom(player, room);
+      send(player, { type: 'matchmaking', code: room.code, mode, waiting: room.players.size,
+        target: room.targetPlayers, timeoutSec: Math.round(QUICK_MATCH_TIMEOUT_MS / 1000) });
+      if (room.players.size >= room.targetPlayers) startMatch(room); // full: start now
       return;
     }
   }
-  const room = makeRoom({ ...opts, quick: true });
+  const room = makeRoom({ ...opts, mode, quick: true });
   joinRoom(player, room);
+  send(player, { type: 'matchmaking', code: room.code, mode, waiting: 1,
+    target: room.targetPlayers, timeoutSec: Math.round(QUICK_MATCH_TIMEOUT_MS / 1000) });
+  if (room.players.size >= room.targetPlayers) { startMatch(room); return; }
+  // 30s queue: if it does not fill with real players, bots fill the rest.
+  room.queueTimer = setTimeout(() => {
+    room.queueTimer = null;
+    if (room.state === 'lobby' && room.players.size > 0) startMatch(room);
+  }, QUICK_MATCH_TIMEOUT_MS);
+  if (room.queueTimer.unref) room.queueTimer.unref();
 }
 
-function handleMessage(player, raw) {
+async function handleMessage(player, raw) {
   let msg;
   try { msg = JSON.parse(raw); } catch { return; }
   if (!msg || typeof msg.type !== 'string') return;
@@ -115,8 +144,8 @@ function handleMessage(player, raw) {
     case 'hello': {
       player.name = String(msg.name || 'Player').slice(0, 24);
       player.uid = String(msg.uid || '').slice(0, 16);
-      player.level = Number(msg.level) || 1;
-      player.rank = String(msg.rank || 'Bronze').slice(0, 20);
+      player.level = Math.min(100, Math.max(1, Math.floor(Number(msg.level)) || 1));
+      player.rank = String(msg.rank || 'Bronze').slice(0, 24);
       send(player, { type: 'welcome', playerId: player.id, notice, maintenance });
       break;
     }
@@ -150,12 +179,7 @@ function handleMessage(player, raw) {
       const room = rooms.get(player.roomCode);
       if (!room) return;
       if (room.hostId !== player.id) return send(player, { type: 'error', message: 'Only the host can start' });
-      room.state = 'playing';
-      broadcast(room, {
-        type: 'match-started', code: room.code, mode: room.mode, map: room.map,
-        botsFill: room.botsFill, botsNeeded: room.botsFill ? Math.max(0, MAX_PLAYERS - room.players.size) : 0,
-        players: [...room.players.values()].map(p => ({ id: p.id, name: p.name })),
-      });
+      startMatch(room);
       break;
     }
     case 'state': { // position/rotation/hp/action relay, throttled
@@ -283,12 +307,7 @@ const server = http.createServer(async (req, res) => {
       const room = rooms.get(String(body.code || '').toUpperCase().trim());
       if (!room) return json(res, 404, { ok: false, error: 'Room not found' });
       if (room.state === 'playing') return json(res, 409, { ok: false, error: 'Match already started' });
-      room.state = 'playing';
-      broadcast(room, {
-        type: 'match-started', code: room.code, mode: room.mode, map: room.map,
-        botsFill: room.botsFill, botsNeeded: room.botsFill ? Math.max(0, MAX_PLAYERS - room.players.size) : 0,
-        players: [...room.players.values()].map(p => ({ id: p.id, name: p.name })),
-      });
+      startMatch(room);
       return json(res, 200, { ok: true, code: room.code, players: room.players.size });
     }
     if (path === '/admin/close-room' && req.method === 'POST') {
@@ -324,7 +343,7 @@ wss.on('connection', ws => {
   players.set(player.id, player);
   send(player, { type: 'connected', playerId: player.id, notice, maintenance });
 
-  ws.on('message', raw => handleMessage(player, raw.toString()));
+  ws.on('message', raw => { handleMessage(player, raw.toString()).catch(e => console.warn('[msg]', e.message)); });
   ws.on('pong', () => { player.alive = true; });
   ws.on('close', () => { leaveRoom(player); players.delete(player.id); });
   ws.on('error', () => { try { ws.close(); } catch {} });

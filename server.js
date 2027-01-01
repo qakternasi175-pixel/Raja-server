@@ -21,6 +21,16 @@ const startedAt = Date.now();
 const rooms = new Map();
 /** @type {Map<string, object>} playerId -> player */
 const players = new Map();
+/** Friends: uid -> online player; uid -> last known profile (in-memory;
+ *  friend lists themselves are kept on each player's phone). */
+const onlineByUid = new Map();
+const knownProfiles = new Map();
+const validUid = u => /^\d{10}$/.test(String(u || ''));
+function publicProfile(p) {
+  return { uid: p.uid, name: p.name, level: p.level, rank: p.rank,
+    online: true, inMatch: !!(p.roomCode && rooms.get(p.roomCode) &&
+      rooms.get(p.roomCode).state === 'playing') };
+}
 let maintenance = { on: false, message: '' };
 let notice = '';
 
@@ -43,6 +53,22 @@ function broadcast(room, obj, exceptId) {
     if (p.id !== exceptId && p.ws.readyState === 1) p.ws.send(msg);
   }
 }
+// --- Voice chat (WebRTC signaling relay only; audio goes peer-to-peer) ---
+function voicePeer(p) {
+  return { id: p.id, name: p.name, uid: p.uid, muted: !!p.voiceMuted };
+}
+function voicePeersInRoom(room, exceptId) {
+  return [...room.players.values()]
+    .filter(p => p.voice && p.id !== exceptId).map(voicePeer);
+}
+function leaveVoice(player) {
+  if (!player.voice) return;
+  player.voice = false;
+  player.voiceMuted = false;
+  const room = player.roomCode ? rooms.get(player.roomCode) : null;
+  if (room) broadcast(room, { type: 'voice-left', playerId: player.id }, player.id);
+}
+
 function lobbyPayload(room) {
   return {
     type: 'lobby',
@@ -55,6 +81,7 @@ function lobbyPayload(room) {
     maxPlayers: MAX_PLAYERS,
     players: [...room.players.values()].map(p => ({
       id: p.id, name: p.name, uid: p.uid, level: p.level, rank: p.rank, ready: p.ready,
+      voice: !!p.voice, voiceMuted: !!p.voiceMuted,
     })),
   };
 }
@@ -85,7 +112,8 @@ function joinRoom(player, room) {
   broadcast(room, lobbyPayload(room));
 }
 function leaveRoom(player) {
-  if (!player.roomCode) return;
+  if (!player.roomCode) { player.voice = false; return; }
+  leaveVoice(player); // tell room voice peers before the player goes
   const room = rooms.get(player.roomCode);
   player.roomCode = null;
   if (!room) return;
@@ -143,10 +171,82 @@ async function handleMessage(player, raw) {
   switch (msg.type) {
     case 'hello': {
       player.name = String(msg.name || 'Player').slice(0, 24);
-      player.uid = String(msg.uid || '').slice(0, 16);
+      player.uid = validUid(msg.uid) ? String(msg.uid) : '';
       player.level = Math.min(100, Math.max(1, Math.floor(Number(msg.level)) || 1));
       player.rank = String(msg.rank || 'Bronze').slice(0, 24);
-      send(player, { type: 'welcome', playerId: player.id, notice, maintenance });
+      if (player.uid) {
+        const old = onlineByUid.get(player.uid);
+        if (old && old !== player) { // same UID opened elsewhere: newest wins
+          send(old, { type: 'error', message: 'This UID signed in on another device' });
+          try { old.ws.close(4002, 'duplicate uid'); } catch {}
+        }
+        onlineByUid.set(player.uid, player);
+        knownProfiles.set(player.uid, { uid: player.uid, name: player.name,
+          level: player.level, rank: player.rank, lastSeen: Date.now() });
+      }
+      send(player, { type: 'welcome', playerId: player.id, uid: player.uid, notice, maintenance });
+      break;
+    }
+    case 'friend-search': {
+      const q = String(msg.uid || '').replace(/\D/g, '');
+      if (!validUid(q)) return send(player, { type: 'friend-search-result', found: false, uid: q, error: 'Enter the full 10-digit UID' });
+      if (q === player.uid) return send(player, { type: 'friend-search-result', found: false, uid: q, error: 'That is your own UID' });
+      const target = onlineByUid.get(q);
+      if (target) return send(player, { type: 'friend-search-result', found: true, player: publicProfile(target) });
+      const known = knownProfiles.get(q);
+      if (known) return send(player, { type: 'friend-search-result', found: true,
+        player: { ...known, online: false, inMatch: false } });
+      return send(player, { type: 'friend-search-result', found: false, uid: q,
+        error: 'No player with this UID. Ask your friend to open the game once, then search again.' });
+    }
+    case 'friend-request': {
+      const q = String(msg.uid || '').replace(/\D/g, '');
+      const target = onlineByUid.get(q);
+      if (!validUid(q) || q === player.uid) return send(player, { type: 'error', message: 'Invalid UID' });
+      if (!target) return send(player, { type: 'error', message: 'Friend is offline. Ask them to open the game, then try again.' });
+      send(target, { type: 'friend-request', from: publicProfile(player) });
+      send(player, { type: 'friend-request-sent', uid: q });
+      break;
+    }
+    case 'friend-response': {
+      const q = String(msg.uid || '').replace(/\D/g, '');
+      const target = onlineByUid.get(q);
+      if (target) send(target, { type: msg.accept ? 'friend-accepted' : 'friend-declined',
+        from: publicProfile(player) });
+      if (msg.accept) send(player, { type: 'friend-accepted',
+        from: target ? publicProfile(target) : (knownProfiles.get(q) || { uid: q, name: 'Player' }) });
+      break;
+    }
+    case 'squad-invite': {
+      const q = String(msg.uid || '').replace(/\D/g, '');
+      const target = onlineByUid.get(q);
+      if (!validUid(q) || q === player.uid) return send(player, { type: 'error', message: 'Invalid UID' });
+      if (!target) return send(player, { type: 'error', message: 'Friend is offline. Ask them to open the game, then invite again.' });
+      if (maintenance.on) return send(player, { type: 'error', message: maintenance.message || 'Server maintenance' });
+      let room = player.roomCode ? rooms.get(player.roomCode) : null;
+      if (!room || room.state !== 'lobby') { // make a lobby for the inviter
+        room = makeRoom({ mode: msg.mode, map: msg.map, botsFill: msg.botsFill });
+        joinRoom(player, room);
+      }
+      if (room.players.size >= MAX_PLAYERS) return send(player, { type: 'error', message: 'Room is full' });
+      send(target, { type: 'squad-invite', from: publicProfile(player),
+        code: room.code, mode: room.mode, map: room.map });
+      send(player, { type: 'squad-invite-sent', uid: q, code: room.code });
+      break;
+    }
+    case 'squad-invite-response': {
+      const code = String(msg.code || '').toUpperCase().trim();
+      const room = rooms.get(code);
+      const inviter = onlineByUid.get(String(msg.uid || '').replace(/\D/g, ''));
+      if (!msg.accept) {
+        if (inviter) send(inviter, { type: 'squad-invite-declined', from: publicProfile(player) });
+        break;
+      }
+      if (!room) return send(player, { type: 'error', message: 'Room not found' });
+      if (room.state !== 'lobby') return send(player, { type: 'error', message: 'Match already started' });
+      if (room.players.size >= MAX_PLAYERS) return send(player, { type: 'error', message: 'Room is full' });
+      joinRoom(player, room); // now both are in the same lobby; host presses start
+      if (inviter) send(inviter, { type: 'squad-invite-accepted', from: publicProfile(player), code });
       break;
     }
     case 'create-room': {
@@ -205,6 +305,37 @@ async function handleMessage(player, raw) {
       if (!room) return;
       const text = String(msg.text || '').slice(0, 200);
       if (text) broadcast(room, { type: 'chat', playerId: player.id, name: player.name, text });
+      break;
+    }
+    case 'voice-join': { // join voice in current room (lobby or match)
+      const room = rooms.get(player.roomCode);
+      if (!room) return send(player, { type: 'error', message: 'Join a room/squad first, then turn on voice' });
+      player.voice = true;
+      player.voiceMuted = !!msg.muted;
+      send(player, { type: 'voice-peers', peers: voicePeersInRoom(room, player.id) });
+      broadcast(room, { type: 'voice-joined', player: voicePeer(player) }, player.id);
+      break;
+    }
+    case 'voice-leave':
+      leaveVoice(player);
+      send(player, { type: 'voice-left-self' });
+      break;
+    case 'voice-state': { // mute/unmute (and optional speaking flag)
+      if (!player.voice) return;
+      player.voiceMuted = !!msg.muted;
+      const room = rooms.get(player.roomCode);
+      if (room) broadcast(room, { type: 'voice-state', playerId: player.id,
+        muted: player.voiceMuted, speaking: !!msg.speaking }, player.id);
+      break;
+    }
+    case 'voice-signal': { // WebRTC offer/answer/ICE relay, same room + both in voice only
+      const room = rooms.get(player.roomCode);
+      const target = room ? room.players.get(String(msg.to || '')) : null;
+      const sig = msg.signal;
+      if (!room || !player.voice || !target || target === player || !target.voice) return;
+      if (!sig || !['offer', 'answer', 'ice'].includes(sig.kind)) return;
+      if (JSON.stringify(sig).length > 65536) return; // SDP/ICE are small; drop junk
+      send(target, { type: 'voice-signal', from: player.id, name: player.name, signal: sig });
       break;
     }
     case 'leave-room':
@@ -339,13 +470,19 @@ wss.on('connection', ws => {
   const player = {
     id: uid(), ws, name: 'Player', uid: '', level: 1, rank: 'Bronze',
     ready: false, roomCode: null, lastStateAt: 0, alive: true,
+    voice: false, voiceMuted: false,
   };
   players.set(player.id, player);
   send(player, { type: 'connected', playerId: player.id, notice, maintenance });
 
   ws.on('message', raw => { handleMessage(player, raw.toString()).catch(e => console.warn('[msg]', e.message)); });
   ws.on('pong', () => { player.alive = true; });
-  ws.on('close', () => { leaveRoom(player); players.delete(player.id); });
+  ws.on('close', () => {
+    leaveRoom(player); players.delete(player.id);
+    if (player.uid && onlineByUid.get(player.uid) === player) onlineByUid.delete(player.uid);
+    if (player.uid) knownProfiles.set(player.uid, { uid: player.uid, name: player.name,
+      level: player.level, rank: player.rank, lastSeen: Date.now() });
+  });
   ws.on('error', () => { try { ws.close(); } catch {} });
 });
 

@@ -39,6 +39,7 @@ const STATE_MIN_INTERVAL_MS = 50; // throttle state relay per player (~20/s)
 const FRIEND_REQUEST_TTL_MS = 10 * 60 * 1000;
 const SQUAD_INVITE_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_FRIEND_REQUESTS = 20; // incoming, per target UID
+const MAX_PENDING_SQUAD_INVITES = 20; // incoming, per target UID
 // --- Matchmaking (step 1) ---
 const QUICK_MATCH_TIMEOUT_MS = Number(process.env.QUICK_MATCH_TIMEOUT_MS) || 30000;
 const startedAt = Date.now();
@@ -215,6 +216,15 @@ function makeRoom(opts = {}) {
   return room;
 }
 function joinRoom(player, room) {
+  if (player.roomCode === room.code && room.players.has(player.id)) {
+    // Already in this room (re-join own code, quick-match re-queue,
+    // admin move to same room): leaving first would delete the room
+    // when the player is alone in it and orphan them in a room that
+    // is no longer in `rooms`, so the match could never start.
+    send(player, { type: 'joined', code: room.code, playerId: player.id, isHost: room.hostId === player.id });
+    broadcast(room, lobbyPayload(room));
+    return;
+  }
   leaveRoom(player);
   player.roomCode = room.code;
   player.ready = false;
@@ -318,9 +328,9 @@ async function handleMessage(player, raw) {
       player.level = Math.min(100, Math.max(1, Math.floor(Number(msg.level)) || 1));
       player.rank = cleanText(msg.rank, 24, 'Bronze');
       let uidError = '';
+      const token = typeof msg.uidToken === 'string' ? msg.uidToken : '';
+      const tokenOk = /^[A-Za-z0-9_-]{32,128}$/.test(token);
       if (claimedUid && claimedUid !== player.uid) {
-        const token = typeof msg.uidToken === 'string' ? msg.uidToken : '';
-        const tokenOk = /^[A-Za-z0-9_-]{32,128}$/.test(token);
         const known = knownProfiles.get(claimedUid);
         const boundHash = known && known.tokenHash;
         if (boundHash && !(tokenOk && crypto.timingSafeEqual(sha256(token), boundHash))) {
@@ -331,6 +341,12 @@ async function handleMessage(player, raw) {
           player.uid = claimedUid;
           if (tokenOk) player.tokenHash = sha256(token); // bind on first claim
         }
+      } else if (claimedUid && claimedUid === player.uid && tokenOk && !player.tokenHash) {
+        // Same connection, same UID, token supplied only now (e.g. the
+        // client helloed before its token was ready): bind it, unless
+        // another device has already bound this UID in the meantime.
+        const known = knownProfiles.get(claimedUid);
+        if (!(known && known.tokenHash)) player.tokenHash = sha256(token);
       }
       player.helloed = true;
       if (player.uid) {
@@ -432,6 +448,17 @@ async function handleMessage(player, raw) {
       }
       if (room.players.size >= MAX_PLAYERS) return send(player, { type: 'error', message: 'Room is full' });
       prunePending();
+      // One live invite per inviter->target (a fresh invite replaces a
+      // stale code) and a cap on incoming invites, so many accounts
+      // cannot flood one player with squad invites.
+      for (const [k, v] of pendingSquadInvites) {
+        if (v.fromUid === player.uid && v.toUid === q) pendingSquadInvites.delete(k);
+      }
+      let incomingInvites = 0;
+      for (const v of pendingSquadInvites.values()) if (v.toUid === q) incomingInvites++;
+      if (incomingInvites >= MAX_PENDING_SQUAD_INVITES) {
+        return send(player, { type: 'error', message: 'That player has too many invites right now' });
+      }
       pendingSquadInvites.set(player.uid + '->' + q + ':' + room.code,
         { fromUid: player.uid, toUid: q, code: room.code, at: Date.now() });
       send(target, { type: 'squad-invite', from: publicProfile(player),
